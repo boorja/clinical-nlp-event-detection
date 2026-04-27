@@ -1,0 +1,10 @@
+{
+
+  "files.watcherExclude": {
+    "**/task/**": true
+  },
+  "search.exclude": {
+    "**/task": true
+  }
+
+}

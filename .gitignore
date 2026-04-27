@@ -1,0 +1,15 @@
+# Local work folders
+task/
+reports/
+project/
+
+# Notebooks: track only .ipynb files.
+notebooks/**
+!notebooks/
+!notebooks/**/
+!notebooks/*.ipynb
+!notebooks/**/*.ipynb
+notebooks/**/.ipynb_checkpoints/
+
+# macOS
+.DS_Store
