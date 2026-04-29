@@ -1,23 +1,5 @@
 #!/usr/bin/env python3
 """Analisis exploratorio de datos para el corpus de recidiva.
-
-Extiende la version original con dos bloques nuevos:
-1) caracterizacion textual global del corpus por metodo;
-2) extraccion de menciones desde .ann y tablas de frecuencia de entidades.
-
-Notas importantes
------------------
-- Mantiene los 4 CSV originales para no romper el notebook actual.
-- Las metricas descriptivas principales del corpus (frases, palabras, longitud media)
-  se calculan sobre el texto crudo del documento.
-- Las agregaciones lexicas (top words / top abbreviations) usan tokens normalizados
-  derivados del texto crudo para agrupar variantes superficiales.
-- La jerarquia parent/child se deriva de forma generica a partir del label:
-    * label_parent = primer bloque antes de '-'
-    * label_child  = dos primeros bloques unidos por '-'
-  Ejemplo: RECIDIVA-LOCAL-PROB -> parent=RECIDIVA, child=RECIDIVA-LOCAL
-- Si mas adelante tienes una taxonomia explicita (ORGANO, TNM, HISTOLOGIA, ...),
-  esta logica se puede sustituir por una tabla de mapeo externa.
 """
 
 from __future__ import annotations
