@@ -67,7 +67,7 @@ El archivo `.gitignore` excluye varias rutas de trabajo local:
 - `reports/`: contiene salidas generadas por los scripts. No se sube porque son resultados regenerables, pueden ocupar bastante espacio y producen cambios grandes en Git aunque el código no haya cambiado.
 - `project/`: se reserva para configuración o artefactos auxiliares locales. No se sube para evitar mezclar ajustes de entorno con el código reproducible.
 - `.DS_Store`: es metadato automático de macOS y no aporta información al proyecto.
-- `.venv/`: no está pensado para versionarse. En esta copia queda ignorado por el `.gitignore` interno del propio entorno virtual. Los entornos virtuales contienen binarios y paquetes instalados para una máquina concreta; es mejor recrearlos con `python -m venv` y `pip install`.
+- `.venv/`: no está pensado para versionarse. En esta copia queda ignorado por el `.gitignore` interno del propio entorno virtual. Los entornos virtuales contienen binarios y paquetes instalados para una máquina concreta; es mejor recrearlos con `python -m venv` y `pip install`. 
 
 En `notebooks/`, el `.gitignore` ignora todo por defecto y vuelve a permitir únicamente archivos `.ipynb`. También se excluyen los checkpoints de Jupyter (`.ipynb_checkpoints/`) porque son copias temporales generadas por el editor.
 
