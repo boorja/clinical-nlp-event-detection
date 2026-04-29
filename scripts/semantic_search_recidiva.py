@@ -536,12 +536,6 @@ def parse_args() -> argparse.Namespace:
         default=DEFAULT_PRIMARY_METHODS,
         help="Metodos principales para resumen documental adicional.",
     )
-    parser.add_argument(
-        "--positive-margin",
-        type=float,
-        default=0.02,
-        help="Compatibilidad: usa --pos-margin en la nueva logica de decision.",
-    )
     return parser.parse_args()
 
 
@@ -642,16 +636,6 @@ def build_local_context(sentence_norm: str, rel_start: int, rel_end: int, pad: i
 
 def any_pattern_matches(patterns: Sequence[re.Pattern[str]], text: str) -> bool:
     return any(pattern.search(text) for pattern in patterns)
-
-
-def sort_fold_values(values: Iterable[str]) -> List[str]:
-    def fold_key(value: str) -> Tuple[int, object]:
-        stripped = str(value).strip()
-        if stripped.isdigit():
-            return (0, int(stripped))
-        return (1, stripped)
-
-    return sorted(set(values), key=fold_key)
 
 
 # -----------------------------------------------------------------------------
@@ -1880,18 +1864,15 @@ def build_documents_for_method(
             levels=args.levels,
         )
         gold_state = derive_gold_state(row, rec_cols)
-        gold_rec_any = int(any(safe_float(row.get(col, 0.0)) > 0.0 for col in rec_cols))
         docs.append(
             {
                 "method": method,
                 "doc_name": doc_name,
                 "fold": fold,
                 "group": group,
-                "text": text,
                 "lexical_evidence": lexical_evidence,
                 "chunks": chunks,
                 "gold_state": gold_state,
-                "gold_rec_any": gold_rec_any,
             }
         )
         if args.limit_docs is not None and len(docs) >= args.limit_docs:
@@ -2011,7 +1992,6 @@ def build_run_config_rows(args: argparse.Namespace, thresholds: Dict[str, float]
         {"key": "neg_margin", "value": args.neg_margin},
         {"key": "decision_mode", "value": args.decision_mode},
         {"key": "require_anchor_for_presence", "value": args.require_anchor_for_presence},
-        {"key": "positive_margin_legacy", "value": args.positive_margin},
     ]
     for level in DEFAULT_LEVEL_ORDER:
         rows.append({"key": f"threshold_{level}", "value": thresholds[level]})
