@@ -2,6 +2,7 @@
 task/
 reports/
 project/
+.vscode/
 
 # Notebooks: track only .ipynb files.
 notebooks/**
