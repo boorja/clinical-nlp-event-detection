@@ -1,24 +1,19 @@
 #!/usr/bin/env python3
 """Busqueda semantica para deteccion de recidiva local.
-
-Implementa la fase 3 de la metodologia:
-- fragmentacion por frase, parrafo/campo y documento;
-- queries clinicas de presencia, negacion y sospecha;
-- embeddings con Sentence Transformers;
-- similitud coseno y decision por umbrales especificos de nivel;
-- exportacion de evidencias, predicciones y metricas comparables con regex.
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
-import heapq
+import hashlib
 import math
 import os
 import re
+import statistics
 import unicodedata
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+from itertools import product
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -53,9 +48,13 @@ DEFAULT_NEG_THRESHOLD = 0.65
 DEFAULT_POS_MARGIN = 0.00
 DEFAULT_NEG_MARGIN = 0.00
 DEFAULT_REQUIRE_ANCHOR_FOR_PRESENCE = True
-DEFAULT_PRIMARY_METHODS = ["field", "block"]
+DEFAULT_CV_RANDOM_SEED = 13
 DECISION_MODE_HYBRID = "hybrid"
 DECISION_MODE_SEMANTIC = "semantic"
+CV_MODE_ROLLING_10 = "rolling-10"
+CV_MODE_STRATIFIED_10 = "stratified-10"
+CV_SELECTION_CLINICAL_F1 = "clinical_f1"
+CV_FOLDS = [str(i) for i in range(10)]
 LOCAL_CONTEXT_CHARS = 100
 CONFIDENCE_HIGH = 5
 CONFIDENCE_MEDIUM = 3
@@ -63,6 +62,7 @@ CONFIDENCE_MEDIUM = 3
 POS_THRESHOLDS = [0.50, 0.55, 0.60, 0.65, 0.70, 0.75]
 NEG_THRESHOLDS = [0.50, 0.55, 0.60, 0.65, 0.70]
 MARGINS = [0.00, 0.02, 0.03, 0.05]
+LEVEL_THRESHOLD_OFFSETS = [-0.03, 0.00, 0.03]
 
 LOCORREGIONAL_VARIANTS = r"(?:locoregional|locorregional)"
 RECIDIVA_VARIANTS = r"(?:recidiva|reidiva|recivida|reciidva|recidva|recidvia)"
@@ -472,6 +472,39 @@ class DocumentPrediction:
     lexical_trigger_family: str
 
 
+@dataclass
+class DocumentScoring:
+    method: str
+    doc_name: str
+    fold: str
+    original_fold: str
+    group: str
+    lexical_evidence: LexicalEvidence
+    gold_state: str
+    candidates: List[Candidate]
+
+
+@dataclass(frozen=True)
+class CompactCandidate:
+    candidate: Candidate
+    above_threshold: int
+    decision_score: float
+
+
+@dataclass(frozen=True)
+class CompactDecisionDoc:
+    gold_state: str
+    gold_mention_any: int
+    gold_clinical_positive: int
+    lexical_state: str
+    pos_candidate: Optional[CompactCandidate]
+    prob_candidate: Optional[CompactCandidate]
+    neg_candidate: Optional[CompactCandidate]
+    pos_rescue_allowed: bool
+    prob_rescue_allowed: bool
+    semantic_negation_allowed: bool
+
+
 # -----------------------------------------------------------------------------
 # CLI y utilidades
 # -----------------------------------------------------------------------------
@@ -486,6 +519,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--root", default=DEFAULT_ROOT)
     parser.add_argument("--out", default=DEFAULT_OUT)
     parser.add_argument("--methods", nargs="*", default=DEFAULT_METHODS)
+    parser.add_argument(
+        "--index-suffix",
+        default="",
+        help="Sufijo opcional del indice, p. ej. _v2 para indice_recidiva_{method}_v2.csv.",
+    )
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument(
         "--queries-file",
@@ -495,7 +533,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--device", default="auto", help="Dispositivo: auto, cpu, mps o cuda.")
     parser.add_argument("--batch-size", type=int, default=16, help="Batch size de embeddings.")
     parser.add_argument("--doc-batch-size", type=int, default=64, help="Documentos procesados por bloque.")
-    parser.add_argument("--top-k", type=int, default=2, help="Evidencias exportadas por documento y nivel.")
     parser.add_argument(
         "--levels",
         nargs="+",
@@ -503,7 +540,6 @@ def parse_args() -> argparse.Namespace:
         default=DEFAULT_LEVELS,
         help="Niveles de fragmentacion a evaluar.",
     )
-    parser.add_argument("--folds", nargs="*", default=None, help="Opcional: filtra por test_fold, p. ej. --folds 0 1.")
     parser.add_argument("--limit-docs", type=int, default=None, help="Opcional: limita documentos por metodo para pruebas.")
     parser.add_argument("--max-sentence-words", type=int, default=80)
     parser.add_argument("--max-paragraph-words", type=int, default=220)
@@ -529,12 +565,23 @@ def parse_args() -> argparse.Namespace:
         default=DEFAULT_REQUIRE_ANCHOR_FOR_PRESENCE,
         help="Exige anclaje lexico clinico para aceptar predicciones POS/PROB.",
     )
-    parser.add_argument("--tune-thresholds", action="store_true")
     parser.add_argument(
-        "--primary-methods",
-        nargs="*",
-        default=DEFAULT_PRIMARY_METHODS,
-        help="Metodos principales para resumen documental adicional.",
+        "--cv-mode",
+        choices=[CV_MODE_ROLLING_10, CV_MODE_STRATIFIED_10],
+        default=CV_MODE_STRATIFIED_10,
+        help="Modo de validacion cruzada. stratified-10 genera folds estratificados; rolling-10 usa test_fold original.",
+    )
+    parser.add_argument(
+        "--cv-random-seed",
+        type=int,
+        default=DEFAULT_CV_RANDOM_SEED,
+        help="Semilla determinista para asignar folds en --cv-mode stratified-10.",
+    )
+    parser.add_argument(
+        "--cv-selection-metric",
+        choices=[CV_SELECTION_CLINICAL_F1],
+        default=CV_SELECTION_CLINICAL_F1,
+        help="Metrica usada para elegir umbrales en validacion.",
     )
     return parser.parse_args()
 
@@ -564,12 +611,6 @@ def safe_float(value: object) -> float:
         return float(value)
     except (TypeError, ValueError):
         return 0.0
-
-
-def safe_bool(value: object) -> bool:
-    if isinstance(value, bool):
-        return value
-    return str(value).strip().lower() in {"1", "true", "yes", "si", "sí"}
 
 
 def strip_accents(text: str) -> str:
@@ -1453,22 +1494,6 @@ def cosine_similarity_matrix(left_embeddings, right_embeddings):
     return np.clip(similarities, -1.0, 1.0)
 
 
-def push_candidate(
-    heaps: Dict[Tuple[int, str], List[Tuple[float, int, Candidate]]],
-    key: Tuple[int, str],
-    candidate: Candidate,
-    top_k: int,
-    counter: int,
-) -> int:
-    heap = heaps.setdefault(key, [])
-    item = (candidate.similarity, counter, candidate)
-    if len(heap) < top_k:
-        heapq.heappush(heap, item)
-    elif item[0] > heap[0][0]:
-        heapq.heapreplace(heap, item)
-    return counter + 1
-
-
 def better_polarity_candidate(candidate: Candidate, old: Optional[Candidate]) -> bool:
     if old is None:
         return True
@@ -1718,12 +1743,8 @@ def process_document_batch(
     model,
     thresholds: Dict[str, float],
     level_weights: Dict[str, float],
-    top_k: int,
     batch_size: int,
-    args: argparse.Namespace,
-) -> Tuple[List[Candidate], List[DocumentPrediction]]:
-    import numpy as np
-
+) -> List[DocumentScoring]:
     flat_chunks: List[Tuple[int, Chunk]] = []
     texts: List[str] = []
     for doc_idx, doc in enumerate(docs):
@@ -1731,10 +1752,7 @@ def process_document_batch(
             flat_chunks.append((doc_idx, chunk))
             texts.append(chunk.text)
 
-    heaps: Dict[Tuple[int, str], List[Tuple[float, int, Candidate]]] = {}
-    best_by_doc_polarity: Dict[Tuple[int, str], Candidate] = {}
-    best_by_doc: Dict[int, Candidate] = {}
-    counter = 0
+    raw_candidates_by_doc: Dict[int, List[Candidate]] = {idx: [] for idx in range(len(docs))}
 
     if texts:
         chunk_embeddings = encode_texts(model, texts, batch_size=batch_size)
@@ -1775,58 +1793,24 @@ def process_document_batch(
                     anchor_pass=bool(anchor_flags["anchor_pass"]),
                     anchor_reason=str(anchor_flags["anchor_reason"]),
                 )
-                counter = push_candidate(
-                    heaps,
-                    (doc_idx, chunk.level),
-                    candidate,
-                    top_k=top_k,
-                    counter=counter,
-                )
+                raw_candidates_by_doc.setdefault(doc_idx, []).append(candidate)
 
-                polarity_key = (doc_idx, query.polarity)
-                old_polarity = best_by_doc_polarity.get(polarity_key)
-                if better_polarity_candidate(candidate, old_polarity):
-                    best_by_doc_polarity[polarity_key] = candidate
-
-                old_doc = best_by_doc.get(doc_idx)
-                if old_doc is None or candidate.decision_score > old_doc.decision_score:
-                    best_by_doc[doc_idx] = candidate
-
-    match_rows: List[Candidate] = []
-    for key in sorted(heaps.keys(), key=lambda item: (item[0], item[1])):
-        items = sorted(heaps[key], key=lambda item: item[0], reverse=True)
-        for rank, (_, _, candidate) in enumerate(items, start=1):
-            candidate.rank_in_level = rank
-            match_rows.append(candidate)
-
-    prediction_rows: List[DocumentPrediction] = []
+    scoring_rows: List[DocumentScoring] = []
     for doc_idx, doc in enumerate(docs):
-        best_by_polarity = {
-            polarity: candidate
-            for (candidate_doc_idx, polarity), candidate in best_by_doc_polarity.items()
-            if candidate_doc_idx == doc_idx
-        }
-        prediction_rows.append(
-            select_prediction(
+        scoring_rows.append(
+            DocumentScoring(
                 method=str(doc["method"]),
                 doc_name=str(doc["doc_name"]),
                 fold=str(doc["fold"]),
+                original_fold=str(doc["fold"]),
                 group=str(doc["group"]),
-                best_by_polarity=best_by_polarity,
-                best_any=best_by_doc.get(doc_idx),
                 lexical_evidence=doc.get("lexical_evidence", empty_lexical_evidence()),  # type: ignore[arg-type]
                 gold_state=str(doc["gold_state"]),
-                pos_threshold=args.pos_threshold,
-                prob_threshold=args.prob_threshold,
-                neg_threshold=args.neg_threshold,
-                pos_margin=args.pos_margin,
-                neg_margin=args.neg_margin,
-                require_anchor_for_presence=args.require_anchor_for_presence,
-                decision_mode=args.decision_mode,
+                candidates=raw_candidates_by_doc.get(doc_idx, []),
             )
         )
 
-    return match_rows, prediction_rows
+    return scoring_rows
 
 
 # -----------------------------------------------------------------------------
@@ -1842,7 +1826,6 @@ def build_documents_for_method(
 ) -> List[Dict[str, object]]:
     method_dir = root / method
     docs: List[Dict[str, object]] = []
-    allowed_folds = {str(safe_int(fold)) if safe_int(fold) is not None else str(fold) for fold in args.folds or []}
 
     for row in rows:
         doc_name = str(row["nombre"]).strip()
@@ -1850,8 +1833,6 @@ def build_documents_for_method(
         fold_raw = str(row["test_fold"]).strip()
         fold_int = safe_int(fold_raw)
         fold = fold_raw if fold_int is None else str(fold_int)
-        if allowed_folds and fold not in allowed_folds:
-            continue
         txt_path = method_dir / f"{doc_name}.txt"
         text = read_text(txt_path) if txt_path.exists() else ""
         lexical_evidence = select_best_lexical_evidence(extract_lexical_evidences(text))
@@ -1895,9 +1876,9 @@ def analyze_method(
     thresholds: Dict[str, float],
     level_weights: Dict[str, float],
     args: argparse.Namespace,
-) -> Tuple[List[Candidate], List[DocumentPrediction]]:
+) -> List[DocumentScoring]:
     method_dir = root / method
-    index_path = root / f"indice_recidiva_{method}.csv"
+    index_path = root / f"indice_recidiva_{method}{args.index_suffix}.csv"
 
     if not method_dir.is_dir():
         raise FileNotFoundError(f"No existe el directorio del metodo: {method_dir}")
@@ -1915,27 +1896,23 @@ def analyze_method(
         raise ValueError(f"El metodo '{method}' no tiene columnas RECIDIVA-LOCAL* en el indice.")
 
     docs = build_documents_for_method(root, method, rows, rec_cols, args)
-    all_matches: List[Candidate] = []
-    all_predictions: List[DocumentPrediction] = []
+    all_scoring: List[DocumentScoring] = []
 
     total_batches = math.ceil(len(docs) / max(1, args.doc_batch_size))
     for batch_idx, doc_batch in enumerate(iter_batches(docs, max(1, args.doc_batch_size)), start=1):
-        matches, predictions = process_document_batch(
+        scoring_rows = process_document_batch(
             docs=doc_batch,
             queries=queries,
             query_embeddings=query_embeddings,
             model=model,
             thresholds=thresholds,
             level_weights=level_weights,
-            top_k=args.top_k,
             batch_size=args.batch_size,
-            args=args,
         )
-        all_matches.extend(matches)
-        all_predictions.extend(predictions)
-        print(f"[{method}] batch {batch_idx}/{total_batches}: {len(predictions)} documentos")
+        all_scoring.extend(scoring_rows)
+        print(f"[{method}] batch {batch_idx}/{total_batches}: {len(scoring_rows)} documentos", flush=True)
 
-    return all_matches, all_predictions
+    return all_scoring
 
 
 # -----------------------------------------------------------------------------
@@ -1967,18 +1944,28 @@ def write_csv(rows: Sequence[Dict[str, object]], output_path: Path, fieldnames: 
             writer.writerow({key: format_value(row.get(key, "")) for key in fieldnames})
 
 
+def cv_fold_source(cv_mode: str) -> str:
+    if cv_mode == CV_MODE_ROLLING_10:
+        return "original_test_fold"
+    if cv_mode == CV_MODE_STRATIFIED_10:
+        return "stratified_generated"
+    raise ValueError(f"Modo CV no soportado: {cv_mode}")
+
+
 def build_run_config_rows(args: argparse.Namespace, thresholds: Dict[str, float], level_weights: Dict[str, float]) -> List[Dict[str, object]]:
     rows = [
         {"key": "model", "value": args.model},
         {"key": "queries_file", "value": args.queries_file or "default_queries"},
         {"key": "requested_device", "value": args.device},
         {"key": "methods", "value": ",".join(args.methods)},
-        {"key": "primary_methods", "value": ",".join(args.primary_methods)},
-        {"key": "method_recommendation", "value": "field/block para decision documental; line/heuristic para analisis de evidencia"},
+        {"key": "index_suffix", "value": args.index_suffix},
+        {"key": "cv_mode", "value": args.cv_mode},
+        {"key": "cv_selection_metric", "value": args.cv_selection_metric},
+        {"key": "cv_fold_source", "value": cv_fold_source(args.cv_mode)},
+        {"key": "cv_n_splits", "value": len(CV_FOLDS)},
+        {"key": "cv_random_seed", "value": args.cv_random_seed if args.cv_mode == CV_MODE_STRATIFIED_10 else ""},
         {"key": "levels", "value": ",".join(args.levels)},
-        {"key": "folds", "value": ",".join(args.folds or [])},
         {"key": "limit_docs", "value": args.limit_docs if args.limit_docs is not None else ""},
-        {"key": "top_k", "value": args.top_k},
         {"key": "batch_size", "value": args.batch_size},
         {"key": "doc_batch_size", "value": args.doc_batch_size},
         {"key": "max_sentence_words", "value": args.max_sentence_words},
@@ -1999,195 +1986,648 @@ def build_run_config_rows(args: argparse.Namespace, thresholds: Dict[str, float]
     return rows
 
 
-def classify_error(row: Dict[str, object]) -> Tuple[str, str]:
-    gold_clinical = int(row["gold_clinical_positive"])
-    pred_clinical = int(row["predicted_clinical_positive"])
-    gold_state = str(row["gold_state"])
-    predicted_state = str(row["predicted_state"])
-
-    subtype = ""
-    if gold_clinical == 0 and pred_clinical == 1:
-        error_type = "clinical_false_positive"
-        if gold_state == "NEG" and predicted_state in {"POS", "PROB"}:
-            subtype = "negation_confused_as_presence"
-    elif gold_clinical == 1 and pred_clinical == 0:
-        error_type = "clinical_false_negative"
-    elif gold_state != predicted_state:
-        error_type = "state_mismatch"
-    else:
-        error_type = "correct"
-    return error_type, subtype
+def level_threshold_grid(base_threshold: float) -> List[float]:
+    values = {
+        round(max(0.0, min(1.0, base_threshold + offset)), 2)
+        for offset in LEVEL_THRESHOLD_OFFSETS
+    }
+    return sorted(values)
 
 
-def recompute_state_from_scores(
-    row: Dict[str, object],
+def iter_level_threshold_sets(
+    args: argparse.Namespace,
+    base_thresholds: Dict[str, float],
+) -> Iterable[Dict[str, float]]:
+    active_levels = [level for level in DEFAULT_LEVEL_ORDER if level in set(args.levels)]
+    grids = [level_threshold_grid(base_thresholds[level]) for level in active_levels]
+    for values in product(*grids):
+        thresholds = dict(base_thresholds)
+        thresholds.update({level: value for level, value in zip(active_levels, values)})
+        yield thresholds
+
+
+def candidate_for_level_thresholds(candidate: Candidate, level_thresholds: Dict[str, float]) -> Candidate:
+    threshold = level_thresholds[candidate.level]
+    return replace(
+        candidate,
+        level_threshold=threshold,
+        above_threshold=int(candidate.similarity >= threshold),
+    )
+
+
+def compact_candidate_for_level_thresholds(
+    candidate: Candidate,
+    level_thresholds: Dict[str, float],
+) -> CompactCandidate:
+    threshold = level_thresholds[candidate.level]
+    return CompactCandidate(
+        candidate=candidate,
+        above_threshold=int(candidate.similarity >= threshold),
+        decision_score=candidate.decision_score,
+    )
+
+
+def better_compact_candidate(candidate: CompactCandidate, old: Optional[CompactCandidate]) -> bool:
+    if old is None:
+        return True
+    if candidate.above_threshold != old.above_threshold:
+        return candidate.above_threshold > old.above_threshold
+    return candidate.decision_score > old.decision_score
+
+
+def compact_candidate_score(candidate: Optional[CompactCandidate]) -> float:
+    if candidate is None or not candidate.above_threshold:
+        return 0.0
+    return float(candidate.decision_score)
+
+
+def build_compact_decision_docs(
+    scoring_rows: Sequence[DocumentScoring],
+    level_thresholds: Dict[str, float],
+    args: argparse.Namespace,
+) -> List[CompactDecisionDoc]:
+    compact_docs: List[CompactDecisionDoc] = []
+    for scoring in scoring_rows:
+        best_by_polarity: Dict[str, CompactCandidate] = {}
+        for raw_candidate in scoring.candidates:
+            candidate = compact_candidate_for_level_thresholds(raw_candidate, level_thresholds)
+            old_polarity = best_by_polarity.get(raw_candidate.query_polarity)
+            if better_compact_candidate(candidate, old_polarity):
+                best_by_polarity[raw_candidate.query_polarity] = candidate
+
+        pos_candidate = best_by_polarity.get("POS")
+        prob_candidate = best_by_polarity.get("PROB")
+        neg_candidate = best_by_polarity.get("NEG")
+        semantic_negation_allowed_flag, _semantic_negation_reason = semantic_negation_allowed(
+            neg_candidate.candidate if neg_candidate is not None else None
+        )
+        compact_docs.append(
+            CompactDecisionDoc(
+                gold_state=scoring.gold_state,
+                gold_mention_any=int(scoring.gold_state != "NONE"),
+                gold_clinical_positive=int(scoring.gold_state in {"POS", "PROB"}),
+                lexical_state=scoring.lexical_evidence.lexical_state,
+                pos_candidate=pos_candidate,
+                prob_candidate=prob_candidate,
+                neg_candidate=neg_candidate,
+                pos_rescue_allowed=semantic_rescue_allowed(
+                    pos_candidate.candidate if pos_candidate is not None else None,
+                    require_anchor_for_presence=args.require_anchor_for_presence,
+                ),
+                prob_rescue_allowed=semantic_rescue_allowed(
+                    prob_candidate.candidate if prob_candidate is not None else None,
+                    require_anchor_for_presence=args.require_anchor_for_presence,
+                ),
+                semantic_negation_allowed=semantic_negation_allowed_flag,
+            )
+        )
+    return compact_docs
+
+
+def predict_compact_state(
+    doc: CompactDecisionDoc,
     pos_threshold: float,
-    prob_threshold: float,
     neg_threshold: float,
     margin: float,
-    require_anchor_for_presence: bool,
+    args: argparse.Namespace,
 ) -> str:
-    pos_score = safe_float(row.get("best_pos_score", 0.0))
-    prob_score = safe_float(row.get("best_prob_score", 0.0))
-    neg_score = safe_float(row.get("best_neg_score", 0.0))
-    if pos_score >= prob_score:
-        presence_score = pos_score
-        presence_threshold = pos_threshold
+    pos_candidate = doc.pos_candidate
+    prob_candidate = doc.prob_candidate
+    neg_candidate = doc.neg_candidate
+
+    best_pos_score = compact_candidate_score(pos_candidate)
+    best_prob_score = compact_candidate_score(prob_candidate)
+    best_neg_score = compact_candidate_score(neg_candidate)
+
+    if best_pos_score >= best_prob_score:
+        presence_candidate = pos_candidate
         presence_state = "POS"
+        presence_threshold = pos_threshold
+        best_presence_score = best_pos_score
     else:
-        presence_score = prob_score
-        presence_threshold = prob_threshold
+        presence_candidate = prob_candidate
         presence_state = "PROB"
+        presence_threshold = pos_threshold
+        best_presence_score = best_prob_score
 
-    if neg_score >= neg_threshold and neg_score > presence_score + margin:
-        return "NEG"
-    if presence_score >= presence_threshold and presence_score > neg_score + margin:
-        if safe_bool(row.get("presence_anchor_pass", row.get("anchor_pass", False))) or not require_anchor_for_presence:
-            return presence_state
-    return "NONE"
+    if best_neg_score >= neg_threshold and best_neg_score > best_presence_score + margin:
+        semantic_state = "NEG"
+    elif best_presence_score >= presence_threshold and best_presence_score > best_neg_score + margin:
+        if presence_candidate is not None and (
+            presence_candidate.candidate.anchor_pass or not args.require_anchor_for_presence
+        ):
+            semantic_state = presence_state
+        else:
+            semantic_state = "NONE"
+    else:
+        semantic_state = "NONE"
 
-
-def recompute_hybrid_state(row: Dict[str, object], semantic_state: str) -> str:
-    if str(row.get("decision_mode", DECISION_MODE_SEMANTIC)) != DECISION_MODE_HYBRID:
+    if args.decision_mode != DECISION_MODE_HYBRID:
         return semantic_state
 
-    lexical_state = str(row.get("lexical_state", "NONE"))
-    if lexical_state in {"POS", "PROB"}:
-        return lexical_state
-    if lexical_state == "NEG":
+    if doc.lexical_state in {"POS", "PROB"}:
+        return doc.lexical_state
+    if doc.lexical_state == "NEG":
         return "NEG"
+    if semantic_state in {"POS", "PROB"}:
+        rescue_allowed = doc.pos_rescue_allowed if semantic_state == "POS" else doc.prob_rescue_allowed
+        return semantic_state if rescue_allowed else "NONE"
     if semantic_state == "NEG":
-        return "NEG" if safe_bool(row.get("semantic_negation_allowed", False)) else "NONE"
-    if semantic_state not in {"POS", "PROB"}:
-        return "NONE"
-
-    has_bad_lexical_context = any(
-        safe_bool(row.get(key, False))
-        for key in (
-            "has_lexical_negation",
-            "has_lexical_primary_site_false_friend",
-            "has_lexical_regional_false_friend",
-        )
-    )
-    has_distant_without_strict_local = safe_bool(row.get("has_lexical_distant_support", False)) and not safe_bool(
-        row.get("has_lexical_strict_local_support", False)
-    )
-    has_anchor = safe_bool(row.get("presence_anchor_pass", row.get("anchor_pass", False)))
-    if has_anchor and not has_bad_lexical_context and not has_distant_without_strict_local:
-        return semantic_state
+        return "NEG" if doc.semantic_negation_allowed else "NONE"
     return "NONE"
 
 
-def build_threshold_tuning_rows(prediction_rows: Sequence[Dict[str, object]]) -> List[Dict[str, object]]:
-    tuning_rows: List[Dict[str, object]] = []
-    grouped: Dict[Tuple[object, object], List[Dict[str, object]]] = {}
-    for row in prediction_rows:
-        grouped.setdefault((row["method"], row["fold"]), []).append(row)
+def binary_metrics_from_counts(tp: int, tn: int, fp: int, fn: int) -> Dict[str, float]:
+    total = tp + tn + fp + fn
+    precision = tp / (tp + fp) if (tp + fp) else 0.0
+    recall = tp / (tp + fn) if (tp + fn) else 0.0
+    f1 = 2 * precision * recall / (precision + recall) if (precision + recall) else 0.0
+    accuracy = (tp + tn) / total if total else 0.0
+    return {
+        "tp": tp,
+        "tn": tn,
+        "fp": fp,
+        "fn": fn,
+        "precision": precision,
+        "recall": recall,
+        "f1": f1,
+        "accuracy": accuracy,
+    }
 
-    for (method, fold), rows in sorted(grouped.items(), key=lambda item: (str(item[0][0]), str(item[0][1]))):
+
+def summarize_compact_metrics(
+    compact_docs: Sequence[CompactDecisionDoc],
+    pos_threshold: float,
+    neg_threshold: float,
+    margin: float,
+    args: argparse.Namespace,
+) -> Dict[str, object]:
+    mention_tp = mention_tn = mention_fp = mention_fn = 0
+    clinical_tp = clinical_tn = clinical_fp = clinical_fn = 0
+    correct_state = 0
+
+    for doc in compact_docs:
+        predicted_state = predict_compact_state(
+            doc,
+            pos_threshold=pos_threshold,
+            neg_threshold=neg_threshold,
+            margin=margin,
+            args=args,
+        )
+        predicted_mention_any = int(predicted_state != "NONE")
+        predicted_clinical_positive = int(predicted_state in {"POS", "PROB"})
+
+        if doc.gold_mention_any == 1 and predicted_mention_any == 1:
+            mention_tp += 1
+        elif doc.gold_mention_any == 0 and predicted_mention_any == 0:
+            mention_tn += 1
+        elif doc.gold_mention_any == 0 and predicted_mention_any == 1:
+            mention_fp += 1
+        elif doc.gold_mention_any == 1 and predicted_mention_any == 0:
+            mention_fn += 1
+
+        if doc.gold_clinical_positive == 1 and predicted_clinical_positive == 1:
+            clinical_tp += 1
+        elif doc.gold_clinical_positive == 0 and predicted_clinical_positive == 0:
+            clinical_tn += 1
+        elif doc.gold_clinical_positive == 0 and predicted_clinical_positive == 1:
+            clinical_fp += 1
+        elif doc.gold_clinical_positive == 1 and predicted_clinical_positive == 0:
+            clinical_fn += 1
+
+        correct_state += int(predicted_state == doc.gold_state)
+
+    mention_metrics = binary_metrics_from_counts(mention_tp, mention_tn, mention_fp, mention_fn)
+    clinical_metrics = binary_metrics_from_counts(clinical_tp, clinical_tn, clinical_fp, clinical_fn)
+    n_docs = len(compact_docs)
+    return {
+        "n_docs": n_docs,
+        "mention_precision": mention_metrics["precision"],
+        "mention_recall": mention_metrics["recall"],
+        "mention_f1": mention_metrics["f1"],
+        "mention_accuracy": mention_metrics["accuracy"],
+        "clinical_precision": clinical_metrics["precision"],
+        "clinical_recall": clinical_metrics["recall"],
+        "clinical_f1": clinical_metrics["f1"],
+        "clinical_accuracy": clinical_metrics["accuracy"],
+        "state_accuracy": correct_state / n_docs if n_docs else 0.0,
+    }
+
+
+def recompute_prediction_from_scoring(
+    scoring: DocumentScoring,
+    level_thresholds: Dict[str, float],
+    pos_threshold: float,
+    neg_threshold: float,
+    margin: float,
+    args: argparse.Namespace,
+) -> DocumentPrediction:
+    best_by_polarity: Dict[str, Candidate] = {}
+    best_any: Optional[Candidate] = None
+
+    for raw_candidate in scoring.candidates:
+        candidate = candidate_for_level_thresholds(raw_candidate, level_thresholds)
+        old_polarity = best_by_polarity.get(candidate.query_polarity)
+        if better_polarity_candidate(candidate, old_polarity):
+            best_by_polarity[candidate.query_polarity] = candidate
+        if best_any is None or candidate.decision_score > best_any.decision_score:
+            best_any = candidate
+
+    return select_prediction(
+        method=scoring.method,
+        doc_name=scoring.doc_name,
+        fold=scoring.fold,
+        group=scoring.group,
+        best_by_polarity=best_by_polarity,
+        best_any=best_any,
+        lexical_evidence=scoring.lexical_evidence,
+        gold_state=scoring.gold_state,
+        pos_threshold=pos_threshold,
+        prob_threshold=pos_threshold,
+        neg_threshold=neg_threshold,
+        pos_margin=margin,
+        neg_margin=margin,
+        require_anchor_for_presence=args.require_anchor_for_presence,
+        decision_mode=args.decision_mode,
+    )
+
+
+def cv_selection_tuple(metrics: Dict[str, object], selection_metric: str) -> Tuple[float, float, float, float]:
+    if selection_metric != CV_SELECTION_CLINICAL_F1:
+        raise ValueError(f"Metrica de seleccion CV no soportada: {selection_metric}")
+    return (
+        safe_float(metrics.get("clinical_f1", 0.0)),
+        safe_float(metrics.get("clinical_recall", 0.0)),
+        safe_float(metrics.get("clinical_precision", 0.0)),
+        safe_float(metrics.get("state_accuracy", 0.0)),
+    )
+
+
+def rolling_cv_split(test_fold: str) -> Tuple[str, str, List[str]]:
+    test_int = safe_int(test_fold)
+    if test_int is None:
+        raise ValueError(f"Fold no numerico en rolling-10: {test_fold}")
+    test_fold_norm = str(test_int)
+    val_fold = str((test_int + 1) % 10)
+    train_folds = [fold for fold in CV_FOLDS if fold not in {test_fold_norm, val_fold}]
+    return test_fold_norm, val_fold, train_folds
+
+
+def clinical_stratum(gold_state: str) -> str:
+    return "CLIN_POS" if gold_state in {"POS", "PROB"} else gold_state
+
+
+def stable_assignment_key(scoring: DocumentScoring, seed: int) -> str:
+    raw = f"{seed}|{scoring.method}|{scoring.doc_name}|{scoring.original_fold}|{scoring.group}"
+    return hashlib.md5(raw.encode("utf-8")).hexdigest()
+
+
+def assignment_row(
+    scoring: DocumentScoring,
+    cv_fold: str,
+    cv_mode: str,
+    stratum_size: int,
+) -> Dict[str, object]:
+    stratum = clinical_stratum(scoring.gold_state)
+    return {
+        "method": scoring.method,
+        "doc_name": scoring.doc_name,
+        "original_fold": scoring.original_fold,
+        "cv_fold": cv_fold,
+        "gold_state": scoring.gold_state,
+        "clinical_stratum": stratum,
+        "group": scoring.group,
+        "stratum_key": f"{stratum}|{scoring.group}",
+        "stratum_size": stratum_size,
+        "stratum_lt_n_splits": int(stratum_size < len(CV_FOLDS)),
+        "cv_mode": cv_mode,
+        "cv_fold_source": cv_fold_source(cv_mode),
+    }
+
+
+def build_cv_assignments_for_method(
+    method_rows: Sequence[DocumentScoring],
+    args: argparse.Namespace,
+) -> Tuple[List[Tuple[DocumentScoring, Dict[str, object]]], List[Dict[str, object]]]:
+    if args.cv_mode == CV_MODE_ROLLING_10:
+        assigned: List[Tuple[DocumentScoring, Dict[str, object]]] = []
+        rows: List[Dict[str, object]] = []
+        for scoring in method_rows:
+            fold_int = safe_int(scoring.original_fold)
+            if fold_int is None or str(fold_int) not in set(CV_FOLDS):
+                raise ValueError(
+                    f"Fold original no valido para rolling-10: method={scoring.method} "
+                    f"doc={scoring.doc_name} fold={scoring.original_fold}"
+                )
+            cv_fold = str(fold_int)
+            cv_scoring = replace(scoring, fold=cv_fold)
+            row = assignment_row(cv_scoring, cv_fold, args.cv_mode, stratum_size=0)
+            row["stratum_size"] = ""
+            row["stratum_lt_n_splits"] = ""
+            assigned.append((cv_scoring, row))
+            rows.append(row)
+        return assigned, rows
+
+    if args.cv_mode != CV_MODE_STRATIFIED_10:
+        raise ValueError(f"Modo CV no soportado: {args.cv_mode}")
+
+    strata: Dict[Tuple[str, str], List[DocumentScoring]] = {}
+    for scoring in method_rows:
+        key = (clinical_stratum(scoring.gold_state), scoring.group)
+        strata.setdefault(key, []).append(scoring)
+
+    fold_sizes = {fold: 0 for fold in CV_FOLDS}
+    assigned: List[Tuple[DocumentScoring, Dict[str, object]]] = []
+    rows: List[Dict[str, object]] = []
+
+    def stratum_order(item: Tuple[Tuple[str, str], List[DocumentScoring]]) -> Tuple[int, int, str, str]:
+        (stratum, group), items = item
+        is_background = int(stratum == "NONE")
+        return (is_background, len(items), stratum, group)
+
+    for (_stratum, _group), items in sorted(strata.items(), key=stratum_order):
+        ordered = sorted(items, key=lambda scoring: stable_assignment_key(scoring, args.cv_random_seed))
+        start_idx = min(range(len(CV_FOLDS)), key=lambda idx: (fold_sizes[CV_FOLDS[idx]], idx))
+        for offset, scoring in enumerate(ordered):
+            if _stratum == "NONE":
+                cv_fold = min(CV_FOLDS, key=lambda fold: (fold_sizes[fold], int(fold)))
+            else:
+                cv_fold = CV_FOLDS[(start_idx + offset) % len(CV_FOLDS)]
+            fold_sizes[cv_fold] += 1
+            cv_scoring = replace(scoring, fold=cv_fold)
+            row = assignment_row(cv_scoring, cv_fold, args.cv_mode, stratum_size=len(items))
+            assigned.append((cv_scoring, row))
+            rows.append(row)
+
+    assigned.sort(key=lambda item: (item[0].method, item[1]["cv_fold"], item[0].doc_name))
+    rows.sort(key=lambda row: (str(row["method"]), str(row["cv_fold"]), str(row["doc_name"])))
+    return assigned, rows
+
+
+def threshold_fields(level_thresholds: Dict[str, float]) -> Dict[str, float]:
+    return {
+        f"{level}_threshold": level_thresholds[level]
+        for level in DEFAULT_LEVEL_ORDER
+    }
+
+
+def tune_cv_thresholds_for_split(
+    method: str,
+    test_fold: str,
+    val_fold: str,
+    train_folds: Sequence[str],
+    validation_scoring: Sequence[DocumentScoring],
+    base_thresholds: Dict[str, float],
+    args: argparse.Namespace,
+) -> Tuple[Dict[str, object], Dict[str, float], float, float, float]:
+    best_key: Optional[Tuple[float, float, float, float]] = None
+    best_row: Optional[Dict[str, object]] = None
+    best_level_thresholds: Optional[Dict[str, float]] = None
+    best_pos_threshold = args.pos_threshold
+    best_neg_threshold = args.neg_threshold
+    best_margin = args.pos_margin
+
+    for level_thresholds in iter_level_threshold_sets(args, base_thresholds):
+        compact_docs = build_compact_decision_docs(
+            validation_scoring,
+            level_thresholds=level_thresholds,
+            args=args,
+        )
         for pos_threshold in POS_THRESHOLDS:
             for neg_threshold in NEG_THRESHOLDS:
                 for margin in MARGINS:
-                    tuned_rows = []
-                    for row in rows:
-                        tuned_state = recompute_state_from_scores(
-                            row,
-                            pos_threshold=pos_threshold,
-                            prob_threshold=pos_threshold,
-                            neg_threshold=neg_threshold,
-                            margin=margin,
-                            require_anchor_for_presence=True,
-                        )
-                        tuned_state = recompute_hybrid_state(row, tuned_state)
-                        tuned = dict(row)
-                        tuned["predicted_state"] = tuned_state
-                        tuned["predicted_mention_any"] = int(tuned_state != "NONE")
-                        tuned["predicted_clinical_positive"] = int(tuned_state in {"POS", "PROB"})
-                        tuned["correct_state"] = int(tuned_state == row["gold_state"])
-                        tuned["correct_rec_any"] = int(
-                            int(tuned["predicted_clinical_positive"]) == int(tuned["gold_clinical_positive"])
-                        )
-                        tuned_rows.append(tuned)
-
-                    mention_metrics = compute_binary_metrics(
-                        tuned_rows,
-                        "gold_mention_any",
-                        "predicted_mention_any",
+                    metrics = summarize_compact_metrics(
+                        compact_docs,
+                        pos_threshold=pos_threshold,
+                        neg_threshold=neg_threshold,
+                        margin=margin,
+                        args=args,
                     )
-                    clinical_metrics = compute_binary_metrics(
-                        tuned_rows,
-                        "gold_clinical_positive",
-                        "predicted_clinical_positive",
-                    )
-                    state_accuracy = (
-                        sum(int(row["correct_state"]) for row in tuned_rows) / len(tuned_rows)
-                        if tuned_rows
-                        else 0.0
-                    )
-                    tuning_rows.append(
-                        {
+                    selection_key = cv_selection_tuple(metrics, args.cv_selection_metric)
+                    if best_key is None or selection_key > best_key:
+                        best_key = selection_key
+                        best_level_thresholds = dict(level_thresholds)
+                        best_pos_threshold = pos_threshold
+                        best_neg_threshold = neg_threshold
+                        best_margin = margin
+                        best_row = {
                             "method": method,
-                            "fold": fold,
-                            "decision_mode": rows[0].get("decision_mode", DECISION_MODE_SEMANTIC),
+                            "cv_split": test_fold,
+                            "test_fold": test_fold,
+                            "val_fold": val_fold,
+                            "train_folds": ",".join(train_folds),
+                            "selection_metric": args.cv_selection_metric,
+                            "selection_score": selection_key[0],
+                            **threshold_fields(level_thresholds),
                             "pos_threshold": pos_threshold,
+                            "prob_threshold": pos_threshold,
                             "neg_threshold": neg_threshold,
                             "margin": margin,
-                            "clinical_precision": clinical_metrics["precision"],
-                            "clinical_recall": clinical_metrics["recall"],
-                            "clinical_f1": clinical_metrics["f1"],
-                            "mention_precision": mention_metrics["precision"],
-                            "mention_recall": mention_metrics["recall"],
-                            "mention_f1": mention_metrics["f1"],
-                            "state_accuracy": state_accuracy,
+                            "val_n_docs": metrics.get("n_docs", 0),
+                            "val_clinical_precision": metrics.get("clinical_precision", 0.0),
+                            "val_clinical_recall": metrics.get("clinical_recall", 0.0),
+                            "val_clinical_f1": metrics.get("clinical_f1", 0.0),
+                            "val_mention_precision": metrics.get("mention_precision", 0.0),
+                            "val_mention_recall": metrics.get("mention_recall", 0.0),
+                            "val_mention_f1": metrics.get("mention_f1", 0.0),
+                            "val_state_accuracy": metrics.get("state_accuracy", 0.0),
                         }
-                    )
-    return tuning_rows
+
+    if best_row is None or best_level_thresholds is None:
+        best_level_thresholds = dict(base_thresholds)
+        best_row = {
+            "method": method,
+            "cv_split": test_fold,
+            "test_fold": test_fold,
+            "val_fold": val_fold,
+            "train_folds": ",".join(train_folds),
+            "selection_metric": args.cv_selection_metric,
+            "selection_score": 0.0,
+            **threshold_fields(best_level_thresholds),
+            "pos_threshold": best_pos_threshold,
+            "prob_threshold": best_pos_threshold,
+            "neg_threshold": best_neg_threshold,
+            "margin": best_margin,
+            "val_n_docs": 0,
+            "val_clinical_precision": 0.0,
+            "val_clinical_recall": 0.0,
+            "val_clinical_f1": 0.0,
+            "val_mention_precision": 0.0,
+            "val_mention_recall": 0.0,
+            "val_mention_f1": 0.0,
+            "val_state_accuracy": 0.0,
+        }
+
+    return best_row, best_level_thresholds, best_pos_threshold, best_neg_threshold, best_margin
 
 
-def export_outputs(
+def build_cv_outputs(
+    scoring_rows: Sequence[DocumentScoring],
+    base_thresholds: Dict[str, float],
+    args: argparse.Namespace,
+) -> Tuple[List[Dict[str, object]], List[Dict[str, object]], List[Dict[str, object]]]:
+    scoring_by_method: Dict[str, List[DocumentScoring]] = {}
+    for scoring in scoring_rows:
+        scoring_by_method.setdefault(scoring.method, []).append(scoring)
+
+    threshold_rows: List[Dict[str, object]] = []
+    prediction_rows: List[Dict[str, object]] = []
+    assignment_rows: List[Dict[str, object]] = []
+
+    for method in sorted(
+        scoring_by_method.keys(),
+        key=lambda item: (args.methods.index(item) if item in args.methods else len(args.methods), item),
+    ):
+        method_rows = scoring_by_method[method]
+        assigned_rows, method_assignment_rows = build_cv_assignments_for_method(method_rows, args)
+        assignment_rows.extend(method_assignment_rows)
+        print(
+            f"[cv] method={method} mode={args.cv_mode} docs={len(method_rows)} splits=10",
+            flush=True,
+        )
+        for test_fold in CV_FOLDS:
+            test_fold_norm, val_fold, train_folds = rolling_cv_split(test_fold)
+            validation_scoring = [row for row, _assignment in assigned_rows if row.fold == val_fold]
+            test_scoring = [row for row, _assignment in assigned_rows if row.fold == test_fold_norm]
+            print(
+                (
+                    f"[cv] method={method} split={test_fold_norm} "
+                    f"test={test_fold_norm} val={val_fold} "
+                    f"n_val={len(validation_scoring)} n_test={len(test_scoring)}"
+                ),
+                flush=True,
+            )
+            threshold_row, level_thresholds, pos_threshold, neg_threshold, margin = tune_cv_thresholds_for_split(
+                method=method,
+                test_fold=test_fold_norm,
+                val_fold=val_fold,
+                train_folds=train_folds,
+                validation_scoring=validation_scoring,
+                base_thresholds=base_thresholds,
+                args=args,
+            )
+            threshold_row.update(
+                {
+                    "cv_mode": args.cv_mode,
+                    "cv_fold_source": cv_fold_source(args.cv_mode),
+                }
+            )
+            threshold_rows.append(threshold_row)
+
+            for scoring in test_scoring:
+                prediction = recompute_prediction_from_scoring(
+                    scoring,
+                    level_thresholds=level_thresholds,
+                    pos_threshold=pos_threshold,
+                    neg_threshold=neg_threshold,
+                    margin=margin,
+                    args=args,
+                )
+                row = asdict(prediction)
+                row.update(
+                    {
+                        "cv_split": test_fold_norm,
+                        "cv_test_fold": test_fold_norm,
+                        "cv_val_fold": val_fold,
+                        "cv_train_folds": ",".join(train_folds),
+                        "original_fold": scoring.original_fold,
+                        "cv_fold": test_fold_norm,
+                        "clinical_stratum": clinical_stratum(scoring.gold_state),
+                        "cv_mode": args.cv_mode,
+                        "cv_fold_source": cv_fold_source(args.cv_mode),
+                        **threshold_fields(level_thresholds),
+                        "cv_pos_threshold": pos_threshold,
+                        "cv_prob_threshold": pos_threshold,
+                        "cv_neg_threshold": neg_threshold,
+                        "cv_margin": margin,
+                    }
+                )
+                prediction_rows.append(row)
+            print(
+                (
+                    f"[cv] method={method} split={test_fold_norm} completado "
+                    f"val_f1={safe_float(threshold_row.get('val_clinical_f1', 0.0)):.4f} "
+                    f"test_docs={len(test_scoring)}"
+                ),
+                flush=True,
+            )
+
+    return threshold_rows, prediction_rows, assignment_rows
+
+
+def summarize_cv_metrics_by_method(fold_metric_rows: Sequence[Dict[str, object]]) -> List[Dict[str, object]]:
+    grouped: Dict[str, List[Dict[str, object]]] = {}
+    for row in fold_metric_rows:
+        grouped.setdefault(str(row["method"]), []).append(row)
+
+    metric_cols = [
+        "clinical_precision",
+        "clinical_recall",
+        "clinical_f1",
+        "clinical_accuracy",
+        "mention_precision",
+        "mention_recall",
+        "mention_f1",
+        "mention_accuracy",
+        "state_accuracy",
+        "precision",
+        "recall",
+        "f1",
+        "accuracy",
+    ]
+    rows: List[Dict[str, object]] = []
+    for method, items in sorted(grouped.items(), key=lambda item: item[0]):
+        row: Dict[str, object] = {
+            "method": method,
+            "n_folds": len(items),
+            "n_docs": sum(int(item.get("n_docs", 0)) for item in items),
+        }
+        for col in metric_cols:
+            values = [safe_float(item.get(col, 0.0)) for item in items]
+            row[f"{col}_mean"] = statistics.mean(values) if values else 0.0
+            row[f"{col}_std"] = statistics.stdev(values) if len(values) > 1 else 0.0
+        rows.append(row)
+    return rows
+
+
+def export_cv_outputs(
+    out_dir: Path,
+    args: argparse.Namespace,
+    scoring_rows: Sequence[DocumentScoring],
+    base_thresholds: Dict[str, float],
+) -> None:
+    if args.cv_mode not in {CV_MODE_ROLLING_10, CV_MODE_STRATIFIED_10}:
+        raise ValueError(f"Modo CV no soportado: {args.cv_mode}")
+
+    print(f"Iniciando validacion cruzada {args.cv_mode}...", flush=True)
+    threshold_rows, cv_prediction_rows, assignment_rows = build_cv_outputs(
+        scoring_rows=scoring_rows,
+        base_thresholds=base_thresholds,
+        args=args,
+    )
+    print("Exportando salidas CV...", flush=True)
+    write_csv(threshold_rows, out_dir / "semantic_cv_thresholds.csv")
+    write_csv(cv_prediction_rows, out_dir / "semantic_cv_document_predictions.csv")
+    write_csv(assignment_rows, out_dir / "semantic_cv_fold_assignments.csv")
+    fold_metric_rows = summarize_metrics(cv_prediction_rows, ["method", "fold"]) if cv_prediction_rows else []
+    write_csv(fold_metric_rows, out_dir / "semantic_cv_metrics_by_method_fold.csv")
+    write_csv(
+        summarize_cv_metrics_by_method(fold_metric_rows),
+        out_dir / "semantic_cv_metrics_by_method.csv",
+    )
+    print(f"Validacion cruzada {args.cv_mode} finalizada.", flush=True)
+
+
+def export_metadata(
     out_dir: Path,
     args: argparse.Namespace,
     queries: Sequence[SemanticQuery],
     thresholds: Dict[str, float],
     level_weights: Dict[str, float],
-    matches: Sequence[Candidate],
-    predictions: Sequence[DocumentPrediction],
 ) -> None:
-    match_rows = [asdict(item) for item in matches]
-    prediction_rows = [asdict(item) for item in predictions]
-
-    write_csv(match_rows, out_dir / "semantic_matches.csv")
-    write_csv(prediction_rows, out_dir / "semantic_document_predictions.csv")
-    write_csv(summarize_metrics(prediction_rows, ["method"]), out_dir / "semantic_metrics_by_method.csv")
-    write_csv(
-        summarize_metrics(prediction_rows, ["method", "fold"]),
-        out_dir / "semantic_metrics_by_method_fold.csv",
-    )
-    write_csv(
-        summarize_metrics(prediction_rows, ["method", "group"]),
-        out_dir / "semantic_metrics_by_group.csv",
-    )
-    primary_methods = set(args.primary_methods or [])
-    primary_prediction_rows = [row for row in prediction_rows if row.get("method") in primary_methods]
-    write_csv(
-        summarize_metrics(primary_prediction_rows, ["method"]) if primary_prediction_rows else [],
-        out_dir / "semantic_metrics_primary_methods.csv",
-    )
-
-    error_rows: List[Dict[str, object]] = []
-    for row in prediction_rows:
-        error_type, error_subtype = classify_error(row)
-        enriched = dict(row)
-        enriched["error_type"] = error_type
-        enriched["error_subtype"] = error_subtype
-        error_rows.append(enriched)
-    error_fieldnames = ["error_type", "error_subtype"] + list(prediction_rows[0].keys()) if prediction_rows else None
-    write_csv(error_rows, out_dir / "semantic_error_analysis.csv", error_fieldnames)
-
+    print("Exportando configuracion de ejecucion...", flush=True)
     write_query_config(queries, out_dir)
     write_csv(build_run_config_rows(args, thresholds, level_weights), out_dir / "semantic_run_config.csv")
-    if args.tune_thresholds:
-        write_csv(build_threshold_tuning_rows(prediction_rows), out_dir / "semantic_threshold_tuning.csv")
 
 
 # -----------------------------------------------------------------------------
@@ -2209,13 +2649,12 @@ def main() -> None:
     queries = load_queries(Path(args.queries_file)) if args.queries_file else default_queries()
 
     model, resolved_device = load_sentence_transformer(args.model, args.device)
-    print(f"Dispositivo Torch/SentenceTransformer: {resolved_device}")
+    print(f"Dispositivo Torch/SentenceTransformer: {resolved_device}", flush=True)
     query_embeddings = encode_texts(model, [query.query_text for query in queries], batch_size=args.batch_size)
 
-    all_matches: List[Candidate] = []
-    all_predictions: List[DocumentPrediction] = []
+    all_scoring: List[DocumentScoring] = []
     for method in args.methods:
-        matches, predictions = analyze_method(
+        scoring_rows = analyze_method(
             root=root,
             method=method,
             model=model,
@@ -2225,17 +2664,20 @@ def main() -> None:
             level_weights=level_weights,
             args=args,
         )
-        all_matches.extend(matches)
-        all_predictions.extend(predictions)
+        all_scoring.extend(scoring_rows)
 
-    export_outputs(
+    export_metadata(
         out_dir=out_dir,
         args=args,
         queries=queries,
         thresholds=thresholds,
         level_weights=level_weights,
-        matches=all_matches,
-        predictions=all_predictions,
+    )
+    export_cv_outputs(
+        out_dir=out_dir,
+        args=args,
+        scoring_rows=all_scoring,
+        base_thresholds=thresholds,
     )
 
     print("Busqueda semantica de recidiva finalizada correctamente.")
@@ -2244,17 +2686,13 @@ def main() -> None:
     print(f"Dispositivo: {resolved_device}")
     print(f"Metodos analizados: {', '.join(args.methods)}")
     print("Archivos generados:")
-    print(" - semantic_matches.csv")
-    print(" - semantic_document_predictions.csv")
-    print(" - semantic_metrics_by_method.csv")
-    print(" - semantic_metrics_by_method_fold.csv")
-    print(" - semantic_metrics_by_group.csv")
-    print(" - semantic_metrics_primary_methods.csv")
-    print(" - semantic_error_analysis.csv")
     print(" - semantic_queries.csv")
     print(" - semantic_run_config.csv")
-    if args.tune_thresholds:
-        print(" - semantic_threshold_tuning.csv")
+    print(" - semantic_cv_thresholds.csv")
+    print(" - semantic_cv_document_predictions.csv")
+    print(" - semantic_cv_fold_assignments.csv")
+    print(" - semantic_cv_metrics_by_method_fold.csv")
+    print(" - semantic_cv_metrics_by_method.csv")
 
 
 if __name__ == "__main__":
