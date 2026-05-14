@@ -24,19 +24,100 @@ Los scripts esperan por defecto que el corpus esté disponible en `task/recidiva
 
 | Script | Entrada por defecto | Salida por defecto | Propósito |
 | --- | --- | --- | --- |
-| `scripts/analisis_exploratorio_de_datos_recidiva.py` | `task/recidiva` | `reports/analisis_exploratorio_de_datos` | Resume distribución del corpus, folds, grupos clínicos, etiquetas, menciones y rasgos léxicos. |
-| `scripts/regex_recidiva.py` | `task/recidiva` | `reports/regex_recidiva` | Detecta menciones de recidiva local mediante reglas regex, contexto, negación y agregación documental. |
-| `scripts/semantic_search_recidiva.py` | `task/recidiva` | `reports/semantic_search_recidiva` | Ejecuta búsqueda semántica con Sentence Transformers y exporta evidencias, predicciones y métricas. |
+| `scripts/analisis_exploratorio_de_datos_recidiva.py` | `task/recidiva` | `reports/analisis_exploratorio_de_datos` | Resume distribución del corpus, folds, grupos clínicos, etiquetas, menciones y rasgos léxicos. Acepta `--index-suffix _v2`. |
+| `scripts/regex_recidiva.py` | `task/recidiva` | `reports/regex_recidiva` | Detecta menciones de recidiva local mediante reglas regex, contexto, negación y agregación documental. Acepta `--index-suffix _v2`. |
+| `scripts/semantic_search_recidiva.py` | `task/recidiva` | `reports/semantic_search_recidiva` | Ejecuta búsqueda semántica con Sentence Transformers en modo CV. Por defecto usa `stratified-10`; `rolling-10` queda para reproducibilidad. |
+| `scripts/revisar_anotaciones_recidiva.py` | `task/recidiva` + reportes regex/semánticos | `task/recidiva/indice_recidiva_*_v2.csv` | Revisa detecciones sobre documentos sin anotación y genera índices v2 con log auditable de decisiones. |
 
-Ejemplos de ejecución:
+Ejemplos de ejecución base:
 
 ```bash
 python scripts/analisis_exploratorio_de_datos_recidiva.py
 python scripts/regex_recidiva.py
-python scripts/semantic_search_recidiva.py
+python scripts/semantic_search_recidiva.py --cv-mode stratified-10
 ```
 
 Si se quiere usar otra ubicación para los datos o las salidas, los scripts aceptan argumentos como `--root` y `--out`.
+Los scripts de análisis, regex y búsqueda semántica también aceptan `--index-suffix _v2` para recalcular resultados usando los índices revisados.
+
+## Flujo recomendado con índices v2
+
+El flujo actual del proyecto trabaja contra índices `v2`, generados tras la revisión manual de candidatos. Si esos índices ya existen en `task/recidiva`, se puede empezar directamente en el paso 2.
+
+### 1. Crear o regenerar índices v2
+
+Este paso solo es necesario si se quiere repetir la revisión manual. El estado actual del proyecto asume que ya existen `indice_recidiva_{method}_v2.csv`.
+
+```bash
+python scripts/regex_recidiva.py \
+  --root task/recidiva \
+  --out reports/regex_recidiva_review \
+  --methods block field heuristic line
+
+python scripts/revisar_anotaciones_recidiva.py \
+  --root task/recidiva \
+  --regex-report reports/regex_recidiva_review \
+  --semantic-report reports/<semantic_review_compatible> \
+  --methods block field heuristic line
+```
+
+El revisor crea o actualiza:
+
+- `task/recidiva/indice_recidiva_{method}_v2.csv`
+- `task/recidiva/revision_recidiva_decisiones.csv`
+
+Los `.ann` originales no se modifican; la versión revisada vive en los CSV de índice.
+
+Nota: el revisor interactivo consume reportes de revisión con `regex_document_predictions.csv`/`regex_matches.csv` y `semantic_document_predictions.csv`/`semantic_matches.csv`. El script semántico actual está orientado a evaluación CV y exporta `semantic_cv_*`, por lo que esas salidas CV no son directamente intercambiables con el formato histórico de revisión.
+
+### 2. Recalcular EDA y regex con índices v2
+
+```bash
+python scripts/analisis_exploratorio_de_datos_recidiva.py \
+  --root task/recidiva \
+  --index-suffix _v2 \
+  --out reports/analisis_exploratorio_de_datos_indices_v2
+
+python scripts/regex_recidiva.py \
+  --root task/recidiva \
+  --index-suffix _v2 \
+  --out reports/regex_recidiva_indices_v2 \
+  --methods block field heuristic line
+```
+
+### 3. Ejecutar semántica con CV estratificada e índices v2
+
+```bash
+.venv/bin/python scripts/semantic_search_recidiva.py \
+  --root task/recidiva \
+  --index-suffix _v2 \
+  --out reports/semantic_search_recidiva_stratified_cv_indices_v2 \
+  --methods block field heuristic line \
+  --cv-mode stratified-10 \
+  --cv-random-seed 13
+```
+
+El modo semántico ya no tiene ejecución normal sin CV. `stratified-10` es el modo recomendado porque el corpus tiene pocos positivos; estratifica por positivo clínico (`POS/PROB`), `NEG`, `NONE` y grupo clínico. `rolling-10` se conserva solo para comparar con los folds originales.
+
+Las salidas principales del modo CV son:
+
+- `semantic_cv_document_predictions.csv`
+- `semantic_cv_fold_assignments.csv`
+- `semantic_cv_metrics_by_method.csv`
+- `semantic_cv_metrics_by_method_fold.csv`
+- `semantic_cv_thresholds.csv`
+- `semantic_queries.csv`
+- `semantic_run_config.csv`
+
+## Notebooks principales
+
+Los notebooks leen las salidas de `reports/`, por lo que conviene regenerar los CSV antes de ejecutarlos si cambian los índices o los scripts.
+
+| Notebook | Reportes esperados | Propósito |
+| --- | --- | --- |
+| `notebooks/analisis_exploratorio_de_datos_recidiva.ipynb` | `reports/analisis_exploratorio_de_datos_indices_v2` | Describe corpus, segmentación, folds, grupos, etiquetas y evidencia anotada con índices `v2`. |
+| `notebooks/notebook_regex.ipynb` | `reports/regex_recidiva_indices_v2` | Analiza el rendimiento regex contra índices `v2`, incluyendo errores, folds, grupos y métrica clínica alternativa. |
+| `notebooks/analisis_semantico.ipynb` | `reports/semantic_search_recidiva_stratified_cv_indices_v2` | Analiza la búsqueda semántica con CV estratificada, umbrales, estabilidad, errores y comparación con regex. |
 
 ## Instalación orientativa
 
