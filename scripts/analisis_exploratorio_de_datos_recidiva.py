@@ -74,6 +74,11 @@ def parse_args() -> argparse.Namespace:
         help=f"Directorio de salida para reportes (por defecto: {DEFAULT_OUT}).",
     )
     parser.add_argument(
+        "--index-suffix",
+        default="",
+        help="Sufijo opcional del indice, p. ej. _v2 para indice_recidiva_{method}_v2.csv.",
+    )
+    parser.add_argument(
         "--top-n",
         type=int,
         default=DEFAULT_TOP_N,
@@ -405,10 +410,10 @@ def summarize_records(records: Sequence[Dict[str, object]]) -> Dict[str, float]:
     }
 
 
-def analyze_method(root: str, method: str, stopwords: set) -> Dict[str, object]:
+def analyze_method(root: str, method: str, stopwords: set, index_suffix: str = "") -> Dict[str, object]:
     root_path = Path(root)
     method_dir = root_path / method
-    index_path = root_path / f"indice_recidiva_{method}.csv"
+    index_path = root_path / f"indice_recidiva_{method}{index_suffix}.csv"
 
     if not method_dir.is_dir():
         raise FileNotFoundError(f"No existe el directorio del metodo: {method_dir}")
@@ -961,7 +966,7 @@ def main() -> None:
 
     method_results = {}
     for method in methods:
-        method_results[method] = analyze_method(args.root, method, stopwords)
+        method_results[method] = analyze_method(args.root, method, stopwords, args.index_suffix)
 
     summary_by_method_rows: List[Dict[str, object]] = []
     summary_by_fold_rows: List[Dict[str, object]] = []

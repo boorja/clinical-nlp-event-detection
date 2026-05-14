@@ -40,6 +40,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--root", default=DEFAULT_ROOT)
     parser.add_argument("--out", default=DEFAULT_OUT)
     parser.add_argument("--methods", nargs="*", default=DEFAULT_METHODS)
+    parser.add_argument(
+        "--index-suffix",
+        default="",
+        help="Sufijo opcional del indice, p. ej. _v2 para indice_recidiva_{method}_v2.csv.",
+    )
     return parser.parse_args()
 
 
@@ -894,9 +899,9 @@ def summarize_metrics(predictions_df: pd.DataFrame, group_cols: Sequence[str]) -
 # Lectura del corpus y ejecución
 # -----------------------------------------------------------------------------
 
-def analyze_method(root: Path, method: str) -> Tuple[List[MatchResult], List[DocumentPrediction]]:
+def analyze_method(root: Path, method: str, index_suffix: str = "") -> Tuple[List[MatchResult], List[DocumentPrediction]]:
     method_dir = root / method
-    index_path = root / f"indice_recidiva_{method}.csv"
+    index_path = root / f"indice_recidiva_{method}{index_suffix}.csv"
 
     if not method_dir.is_dir():
         raise FileNotFoundError(f"No existe el directorio del método: {method_dir}")
@@ -976,7 +981,7 @@ def main() -> None:
     all_predictions: List[DocumentPrediction] = []
 
     for method in methods:
-        matches, predictions = analyze_method(root, method)
+        matches, predictions = analyze_method(root, method, args.index_suffix)
         all_matches.extend(matches)
         all_predictions.extend(predictions)
 
