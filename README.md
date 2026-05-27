@@ -26,7 +26,8 @@ Los scripts esperan por defecto que el corpus esté disponible en `task/recidiva
 | --- | --- | --- | --- |
 | `scripts/analisis_exploratorio_de_datos_recidiva.py` | `task/recidiva` | `reports/analisis_exploratorio_de_datos` | Resume distribución del corpus, folds, grupos clínicos, etiquetas, menciones y rasgos léxicos. Acepta `--index-suffix _v2`. |
 | `scripts/regex_recidiva.py` | `task/recidiva` | `reports/regex_recidiva` | Detecta menciones de recidiva local mediante reglas regex, contexto, negación y agregación documental. Acepta `--index-suffix _v2`. |
-| `scripts/semantic_search_recidiva.py` | `task/recidiva` | `reports/semantic_search_recidiva` | Ejecuta búsqueda semántica con Sentence Transformers en modo CV. Por defecto usa `stratified-10`; `rolling-10` queda para reproducibilidad. |
+| `scripts/semantic_search_recidiva.py` | `task/recidiva` | `reports/semantic_search_recidiva_knn` | Ejecuta semántica pura con Sentence Transformers + KNN de ejemplos reales y nested CV. |
+| `scripts/regex_sentence_recidiva.py` | `task/recidiva` | `reports/regex_sentence_recidiva_knn` | Ejecuta el método combinado regex + Sentence Transformers KNN con nested CV. |
 | `scripts/revisar_anotaciones_recidiva.py` | `task/recidiva` + reportes regex/semánticos | `task/recidiva/indice_recidiva_*_v2.csv` | Revisa detecciones sobre documentos sin anotación y genera índices v2 con log auditable de decisiones. |
 
 Ejemplos de ejecución base:
@@ -34,7 +35,8 @@ Ejemplos de ejecución base:
 ```bash
 python scripts/analisis_exploratorio_de_datos_recidiva.py
 python scripts/regex_recidiva.py
-python scripts/semantic_search_recidiva.py --cv-mode stratified-10
+.venv/bin/python scripts/semantic_search_recidiva.py --cv-mode stratified-10
+.venv/bin/python scripts/regex_sentence_recidiva.py --cv-mode stratified-10
 ```
 
 Si se quiere usar otra ubicación para los datos o las salidas, los scripts aceptan argumentos como `--root` y `--out`.
@@ -85,29 +87,58 @@ python scripts/regex_recidiva.py \
   --methods block field heuristic line
 ```
 
-### 3. Ejecutar semántica con CV estratificada e índices v2
+### 3. Ejecutar semántica KNN y regex + sentence KNN con nested CV
 
 ```bash
 .venv/bin/python scripts/semantic_search_recidiva.py \
   --root task/recidiva \
   --index-suffix _v2 \
-  --out reports/semantic_search_recidiva_stratified_cv_indices_v2 \
+  --out reports/semantic_search_recidiva_knn_balanced_indices_v2 \
   --methods block field heuristic line \
   --cv-mode stratified-10 \
-  --cv-random-seed 13
+  --cv-random-seed 13 \
+  --inner-folds 3 \
+  --selection-metric precision_constrained_fbeta \
+  --fbeta-beta 0.5 \
+  --min-clinical-precision 0.20 \
+  --knn-k-values 3 5 7 \
+  --knn-min-similarities 0.60 0.65 0.70 0.75 \
+  --knn-positive-margins 0.05 0.10 0.15 \
+  --knn-min-positive-neighbors 1 2 \
+  --hard-negative-ratio 3 \
+  --max-hard-negative-per-doc 2
+
+.venv/bin/python scripts/regex_sentence_recidiva.py \
+  --root task/recidiva \
+  --index-suffix _v2 \
+  --out reports/regex_sentence_recidiva_knn_balanced_indices_v2 \
+  --methods block field heuristic line \
+  --cv-mode stratified-10 \
+  --cv-random-seed 13 \
+  --inner-folds 3 \
+  --selection-metric precision_constrained_fbeta \
+  --fbeta-beta 0.5 \
+  --min-clinical-precision 0.20 \
+  --knn-k-values 3 5 7 \
+  --knn-min-similarities 0.60 0.65 0.70 0.75 \
+  --knn-positive-margins 0.05 0.10 0.15 \
+  --knn-min-positive-neighbors 1 2 \
+  --hard-negative-ratio 3 \
+  --max-hard-negative-per-doc 2
 ```
 
-El modo semántico ya no tiene ejecución normal sin CV. `stratified-10` es el modo recomendado porque el corpus tiene pocos positivos; estratifica por positivo clínico (`POS/PROB`), `NEG`, `NONE` y grupo clínico. `rolling-10` se conserva solo para comparar con los folds originales.
+Los dos modos con Sentence Transformers usan nested CV. En cada outer fold, los folds restantes se usan para seleccionar hiperparámetros; después se evalúa una sola vez en el fold externo. `stratified-10` es el modo recomendado porque el corpus tiene pocos positivos; `rolling-10` se conserva para comparar con los folds originales. La configuración balanceada usa `F0.5` con restricción de precisión, hard negatives y filtros conservadores de voto para reducir falsos positivos.
 
-Las salidas principales del modo CV son:
+Las salidas principales del modo semántico KNN son:
 
 - `semantic_cv_document_predictions.csv`
 - `semantic_cv_fold_assignments.csv`
 - `semantic_cv_metrics_by_method.csv`
 - `semantic_cv_metrics_by_method_fold.csv`
 - `semantic_cv_thresholds.csv`
-- `semantic_queries.csv`
 - `semantic_run_config.csv`
+
+El modo combinado genera los mismos equivalentes con prefijo `regex_sentence_`.
 
 ## Notebooks principales
 
@@ -117,7 +148,8 @@ Los notebooks leen las salidas de `reports/`, por lo que conviene regenerar los 
 | --- | --- | --- |
 | `notebooks/analisis_exploratorio_de_datos_recidiva.ipynb` | `reports/analisis_exploratorio_de_datos_indices_v2` | Describe corpus, segmentación, folds, grupos, etiquetas y evidencia anotada con índices `v2`. |
 | `notebooks/notebook_regex.ipynb` | `reports/regex_recidiva_indices_v2` | Analiza el rendimiento regex contra índices `v2`, incluyendo errores, folds, grupos y métrica clínica alternativa. |
-| `notebooks/analisis_semantico.ipynb` | `reports/semantic_search_recidiva_stratified_cv_indices_v2` | Analiza la búsqueda semántica con CV estratificada, umbrales, estabilidad, errores y comparación con regex. |
+| `notebooks/analisis_semantico.ipynb` | `reports/semantic_search_recidiva_stratified_cv_indices_v2`, `reports/regex_sentence_recidiva_knn_balanced_reduced_indices_v2` | Analiza la búsqueda semántica histórica con CV estratificada y la compara con regex + sentence KNN balanceado reducido. |
+| `notebooks/comparacion_regex_semantica_regex_sentence.ipynb` | Reportes `regex_recidiva_indices_v2`, `semantic_search_recidiva_knn_*_indices_v2` y `regex_sentence_recidiva_knn_*_indices_v2` disponibles | Compara regex, semántica KNN y regex + sentence KNN, incluyendo ejecuciones `balanced` y `balanced_reduced` si existen. |
 
 ## Instalación orientativa
 
