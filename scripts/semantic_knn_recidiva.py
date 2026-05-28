@@ -36,13 +36,13 @@ from recidiva_knn import (
 )
 
 
-DEFAULT_OUT = "reports/semantic_search_recidiva_knn"
+DEFAULT_OUT = "reports/semantic_knn/run_default"
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Busqueda semantica pura con Sentence Transformers + KNN real "
+            "Semantica pura con Sentence Transformers + KNN real "
             "y nested CV para recidiva local."
         )
     )

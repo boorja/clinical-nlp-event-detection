@@ -18,7 +18,7 @@ import pandas as pd
 
 DEFAULT_METHODS = ["block", "field", "heuristic", "line"]
 DEFAULT_ROOT = "task/recidiva"
-DEFAULT_OUT = "reports/analisis_exploratorio_de_datos"
+DEFAULT_OUT = "reports/eda/indices_originales"
 DEFAULT_STOPWORDS_LANGUAGE = "spanish"
 DEFAULT_TOP_N = 25
 DEFAULT_NEGATION_CUES = [
@@ -60,7 +60,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Analisis exploratorio de datos para recidiva. "
-            "Lee task/recidiva y escribe CSVs en reports/analisis_exploratorio_de_datos."
+            "Lee task/recidiva y escribe CSVs en reports/eda/indices_originales."
         )
     )
     parser.add_argument(

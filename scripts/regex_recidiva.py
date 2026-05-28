@@ -17,7 +17,7 @@ import pandas as pd
 
 DEFAULT_METHODS = ["block", "field", "heuristic", "line"]
 DEFAULT_ROOT = "task/recidiva"
-DEFAULT_OUT = "reports/regex_recidiva"
+DEFAULT_OUT = "reports/regex/indices_originales"
 
 SENTENCE_SPAN_RE = re.compile(r"[^.!?\n]+(?:[.!?]+|$)|[^\n]+")
 CONTEXT_WINDOW_CHARS = 80
@@ -34,7 +34,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
             "Motor Regex para recidiva local. Lee task/recidiva y exporta "
-            "matches/predicciones/métricas a reports/regex_recidiva."
+            "matches/predicciones/métricas a reports/regex/indices_originales."
         )
     )
     parser.add_argument("--root", default=DEFAULT_ROOT)

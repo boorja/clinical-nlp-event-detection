@@ -33,7 +33,7 @@ from recidiva_knn import (
 )
 
 
-DEFAULT_OUT = "reports/regex_sentence_recidiva_knn"
+DEFAULT_OUT = "reports/regex_sentence_knn/run_default"
 
 
 def parse_args() -> argparse.Namespace:

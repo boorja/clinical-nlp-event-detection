@@ -20,8 +20,8 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 DEFAULT_METHODS = ["block", "field", "heuristic", "line"]
 DEFAULT_ROOT = "task/recidiva"
-DEFAULT_REGEX_REPORT = "reports/regex_recidiva_review"
-DEFAULT_SEMANTIC_REPORT = "reports/semantic_search_recidiva_review_all_methods"
+DEFAULT_REGEX_REPORT = "reports/revision/regex_candidates"
+DEFAULT_SEMANTIC_REPORT = "reports/revision/semantic_candidates"
 DEFAULT_OUTPUT_SUFFIX = "_v2"
 DEFAULT_DECISION_LOG = "revision_recidiva_decisiones.csv"
 PREDICTED_STATES = {"POS", "PROB", "NEG"}
