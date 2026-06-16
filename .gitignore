@@ -3,6 +3,10 @@ task/
 reports/
 project/
 .vscode/
+*.pdf
+*.zip
+*.docx
+
 
 # Notebooks: track only .ipynb files.
 notebooks/**
