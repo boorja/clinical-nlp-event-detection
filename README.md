@@ -10,6 +10,7 @@ El repositorio está preparado para revisar resultados ya generados de forma lim
 | --- | --- |
 | Entregable principal | [`notebooks/00_resumen_final.ipynb`](notebooks/00_resumen_final.ipynb) |
 | Cuadernos de apoyo | [`notebooks/`](notebooks/) |
+| Ejecución KNN completa y optimizada en Google Colab | [`notebooks/05_colab_knn_full_gpu.ipynb`](notebooks/05_colab_knn_full_gpu.ipynb) |
 | Scripts experimentales | [`scripts/`](scripts/) |
 | Resultados locales requeridos | `reports/` |
 | Corpus local requerido | `task/recidiva/` |
@@ -17,6 +18,8 @@ El repositorio está preparado para revisar resultados ya generados de forma lim
 **Recomendación principal por F1:** semántica por queries con segmentación `field`.
 
 Esta configuración obtiene el mejor equilibrio entre precisión y recall. Si el objetivo operativo prioriza minimizar falsos positivos, Regex con segmentación `heuristic` sigue siendo la alternativa más conservadora.
+
+La nueva ejecución completa en GPU mejora el mejor resultado independiente de Sentence KNN: `full_gpu_indices_v2` con segmentación `block` alcanza F1 `0.230`, frente al F1 `0.204` de `balanced_reduced_indices_v2` con segmentación `field`. Esta mejora no cambia la recomendación principal.
 
 ## Índice
 
@@ -45,10 +48,12 @@ Como síntesis, las mejores configuraciones por familia son:
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
 | Regex | `indices_v2` | `heuristic` | 0.982 | 0.786 | 0.873 | 1 | 15 |
 | Semántica por queries | `stratified_indices_v2` | `field` | 0.922 | 0.870 | 0.895 | 4 | 7 |
-| Sentence KNN | `balanced_reduced_indices_v2` | `field` | 0.155 | 0.296 | 0.204 | 87 | 38 |
+| Sentence KNN | `full_gpu_indices_v2` | `block` | 0.195 | 0.279 | 0.230 | 70 | 44 |
 | Regex + Sentence KNN | `balanced_reduced_indices_v2` | `block` | 0.831 | 0.803 | 0.817 | 10 | 12 |
 
 Nota: **Semántica por queries** no es semántica pura; corresponde a un método histórico en cascada que combina una capa Regex con similitud semántica basada en queries.
+
+Los índices `v2` se crearon después de una revisión manual de las anotaciones, al detectar algunos casos inconsistentes o incompletos en los índices originales. Las versiones originales se conservan como referencia y las comparaciones finales utilizan `v2` para trabajar con las correcciones revisadas sin modificar el corpus de partida.
 
 ## Qué Abrir Primero
 
@@ -60,7 +65,7 @@ Nota: **Semántica por queries** no es semántica pura; corresponde a un método
 | 4 | [`03_semantica_historica.ipynb`](notebooks/03_semantica_historica.ipynb) | Análisis de la cascada histórica Regex + semántica por queries. |
 | 5 | [`04_comparacion_detallada.ipynb`](notebooks/04_comparacion_detallada.ipynb) | Comparación amplia de ejecuciones y análisis cualitativo. |
 
-Todos los cuadernos localizan automáticamente la raíz del proyecto y pueden ejecutarse desde la raíz o desde `notebooks/`.
+Los cuadernos de análisis localizan automáticamente la raíz del proyecto y pueden ejecutarse desde la raíz o desde `notebooks/`. El cuaderno `05_colab_knn_full_gpu.ipynb` está preparado para Google Colab y carga el corpus privado desde un ZIP.
 
 ## Estructura
 
@@ -71,6 +76,7 @@ notebooks/
   02_regex.ipynb
   03_semantica_historica.ipynb
   04_comparacion_detallada.ipynb
+  05_colab_knn_full_gpu.ipynb
 
 scripts/
   analisis_exploratorio_de_datos_recidiva.py
@@ -92,6 +98,7 @@ reports/                         # local, no versionado
     fast_indices_v2/
     medium_indices_v2/
     balanced_reduced_indices_v2/
+    full_gpu_indices_v2/
   regex_sentence_knn/
     medium_indices_v2/
     balanced_reduced_indices_v2/
@@ -175,8 +182,6 @@ Se eliminaron cuatro carpetas temporales porque eran validaciones parciales, no 
 
 - `reports/tmp_semantic_balanced_smoke`
 - `reports/tmp_regex_sentence_balanced_smoke`
-- `reports/tmp_validacion_codex_semantic`
-- `reports/tmp_validacion_codex_regex_sentence`
 
 ## Privacidad y Versionado
 
